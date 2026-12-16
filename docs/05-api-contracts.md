@@ -1,5 +1,13 @@
 # API contracts
 
+## Field edits and conflict checks
+
+For an update, send only the fields the user edited. An omitted field stays untouched. An explicit `null` clears a nullable field under Q02. If the provider sends a full record, require a reliable list of changed fields or before-and-after values before treating fields as edits.
+
+The portal takes the actor from the authenticated session and assigns `savedAt` on the server. A Salesforce webhook supplies `eventId`, `changedBy`, `occurredAt` and `changedFields`. A late webhook can win for one field and lose for another. Acknowledge after committing the outcome for all fields.
+
+On HTTP 412, use the verified remote changes to re-evaluate each field under [section 7](03-system-design.md#7-conflict-resolution). Preserve independent edits. If only a snapshot is available and the winning edit cannot be established, hold the affected work for verification before retrying.
+
 ## Idempotency and uncertain outcomes
 
 | Interface | Retry contract |

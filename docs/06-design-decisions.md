@@ -78,3 +78,13 @@
 **Trade-off.** Each call adds a Redis round trip. Redis failure can delay sync beyond 30 seconds. Keep limiter keys protected from eviction, pause outbound sends when the limiter is unavailable and retain pending edits in PostgreSQL. A fallback to independent local counters would multiply the quota during an outage.
 
 **Operating assumption.** Redis grants permits atomically on one primary. Replication may lose recent permits during failover, so recovery requires a coordinated pause before traffic resumes. Monitor actual dispatch times because a permit can precede the HTTP call. Verify the rolling limit during concurrent sends, retries and failover before relying on it in production.
+
+## 09. Resolve each field from indexed edit history
+
+**Decision.** Apply last write wins independently to each changed field. Use one append-only `edit_history` table for the audit trail and winner lookup. Keep current values on the customer or contact. The outbox continues to track delivery separately.
+
+**Reason.** One late webhook can contain a stale phone number and a valid city change. A record-wide timestamp would discard the city. An indexed lookup can explain the current value using the same edits we already retain, including edits that lost.
+
+**Alternatives.** A separate field-state table or JSONB metadata could speed up reads but would duplicate ordering information and require another update on every winning change. Revisit if measured history lookups become a bottleneck.
+
+**Trade-off.** Each changed field adds an indexed read and history index maintenance. Concurrent saves to the same record briefly wait for each other. Source clock accuracy affects the winner, and the client still needs to confirm the equal-time preference in [section 7](03-system-design.md#7-conflict-resolution).

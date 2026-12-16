@@ -7,10 +7,10 @@
 | Q01. How many edits should we expect? | Plan for 40 edits/second at peak and 4 edits/second in a quiet hour across both systems, split equally by origin. Use peak traffic during the outage and catch-up until measured rates are available. |
 | Q02. What does a webhook contain? | Assume it contains only edited fields. An omitted field stays unchanged. If Salesforce sends the full record, confirm how to identify which fields were edited. |
 | Q03. Can we recover changes missed during six hours offline? | Full recovery assumes access to each missed edit, its actor and its time through the end of catch-up. If Salesforce returns only current values, intermediate edits cannot be reconstructed. |
-| Q04. What happens when two portal users edit the same field? | Provisionally, the later accepted save wins. Both users see that value on refresh, Salesforce receives it if needed, and both edits remain in history. Confirm any field ownership or tie rule. |
+| Q04. What happens when two portal users edit the same field? | The later accepted save wins. Both users see it on refresh. Send eligible changes in order and keep both in history. Confirm the cross-system tie preference in section 7. |
 | Q05. What establishes edit order? | Use the portal server's `savedAt` time and the signed-in user for portal saves. Salesforce supplies `occurredAt` and `changedBy`. Confirm whether the clocks are close enough to compare edits across systems. |
 
-Confirm that existing records are matched (Q06), redeliveries retain their event IDs and returning writes can be traced (Q07). Safe recovery after a lost reply also depends on unique portal IDs in Salesforce and evidence of which writes succeeded (Q08).
+Confirm that existing records are matched at a known starting point (Q06), redeliveries retain their event IDs and returning writes can be traced (Q07). Safe recovery after a lost reply also depends on unique portal IDs in Salesforce and evidence of which writes succeeded (Q08).
 
 “Billing city” refers to the contact's city. For the reasoning and impact of each assumption, see [Assumptions and questions](02-assumptions-and-questions.md).
 
@@ -71,7 +71,7 @@ For creates, send the fields required to create the record and link a contact to
 
 ## 4. Data Storage
 
-PostgreSQL stores each accepted portal save with its request ID, field history and outbox entry in one transaction. A webhook receipt is committed with the changes it caused. The [data model](04-data-model.md) defines which IDs remain stable across retries and which change when a processor takes over.
+PostgreSQL commits the receipt, field history, current values and any required outbox entry together. Customers and contacts hold the current values. One append-only `edit_history` table also tells us which edit won each field. The [data model](04-data-model.md) describes the lookup index.
 
 ## 5. Inbound Synchronization
 
@@ -137,12 +137,33 @@ For example, after one instance uses 50 permits and another uses 30 within the s
 
 ## 7. Conflict Resolution
 
+**Last write wins per field.** Two edits compete only when they touch the same field on the same record. Use the portal's server-generated `savedAt` or Salesforce's `occurredAt` in UTC. Delivery time never decides the winner.
+
+1. After checking for duplicates and returning writes, lock the customer or contact row in a short PostgreSQL transaction. All writers take this lock before comparing edits. Assign portal save time and sequence under the lock.
+2. Append one history row per changed field, including the actor and original value submitted. For each touched field, read the highest-ranked edit from the [history index](04-data-model.md#field-history-and-winner-lookup). Apply its value to the business row. Omitted fields stay untouched.
+3. Commit the local effects together. For a portal edit, enqueue only fields that won at save time. If the copies still disagree after a Salesforce edit, verify the remote state and send the winning values where needed. A corrective write references the original edit and creates no new user history.
+
+**Equal timestamps.** For two portal saves, the larger per-record save sequence wins. For two Salesforce edits at the same instant, use the greater event ID in byte order as a deterministic fallback. For an exact cross-system tie, provisionally prefer Salesforce (Q04). These fallback rules give a repeatable result. Clock differences or tied timestamps can obscure the actual order.
+
+**Before sending or retrying.** Compare each queued field with the highest-ranked genuine Salesforce edit for that field. Remove a field if that Salesforce edit outranks the queued value. If all fields lose, record the entry as superseded. A later portal save alone leaves earlier eligible sends in order under decision 05. Use the conditional update in the [API contract](05-api-contracts.md) to catch a remote change between checking and writing.
+
 ## 8. Duplicate and Out-of-Order Events
 
 **Duplicate requests.** A repeated portal save with the same request ID returns its saved result. A repeated Salesforce event with the same event ID receives a success acknowledgement after the first commit. Both paths produce one set of history entries. Reusing an ID with a different payload is an error. A different event ID with an older edit time still needs a field-level ordering check.
+
+**Out-of-order example.** A delayed Salesforce edit at 10:00:05 contains both phone and city. The two fields have different histories.
+
+| Field | Current winner | Delayed edit | Result |
+|---|---|---|---|
+| Phone | 222 at 10:00:10 | 111 at 10:00:05 | Keep 222 and record 111 in history. |
+| City | Delhi at 10:00:02 | Pune at 10:00:05 | Apply Pune and keep both city edits. |
+
+Receiving the same event again leaves both the current record and the number of history entries unchanged.
+
 ## 9. Synchronization Loop Prevention
 
 Use the outgoing edit reference assumed in Q07 to match a returning webhook to our own write, even if it arrives before the API response. Acknowledge the confirmed echo without creating another user edit or outbound send. Process any independently identified Salesforce edits normally.
+
 ## 10. Outage and Recovery Calculations
 
 ## 11. Monitoring and Alerting
