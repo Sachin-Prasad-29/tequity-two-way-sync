@@ -39,7 +39,7 @@ flowchart LR
             Sync["Background sync"]
         end
         API -->|Save records, history and outgoing edits| DB[("PostgreSQL")]
-        DB -->|Pending outbox entries| Sync
+        Sync -->|Poll outbox every second when idle| DB
         Sync -->|Record delivery outcome| DB
     end
     SF["Salesforce"] -->|HTTPS webhook| API
@@ -65,6 +65,14 @@ For creates, send the fields required to create the record and link a contact to
 ## 5. Inbound Synchronization
 
 ## 6. Outbound Synchronization
+
+### 6.1 Finding pending work
+
+The Node.js backend checks the PostgreSQL outbox at startup and **every second while idle**. A single polling loop reads a bounded batch of ready entries through an index. This includes earlier attempts whose retry time has arrived, even if nobody has saved another record.
+
+While ready work remains, the loop fetches more as sending capacity becomes available. It waits when Salesforce asks us to slow down or all sending capacity is in use. A timer tick cannot start a second polling loop in the same process.
+
+An edit saved just after an idle check normally waits up to about one second for discovery. The 30-second target also includes time waiting behind other edits, making the API call and becoming visible in Salesforce. Polling adds idle database reads in exchange for simple restart and retry handling. See [decision 04](06-design-decisions.md#04-poll-the-outbox-every-second-while-idle).
 
 ## 7. Conflict Resolution
 

@@ -28,4 +28,17 @@
 - A single pending flag on a contact can hide a second edit if the first send completes after the second save.
 - Reusing the history table saves a table, but couples audit retention to retry updates and cleanup. One save can also change several fields, creating several history entries for a single outgoing request.
 
-**Cost and limits.** The outbox adds writes, indexes and cleanup. A crash after Salesforce accepts a request can still cause a repeated attempt. We need to decide how to discover pending work, retry safely and keep older sends from overwriting newer edits.
+**Cost and limits.** The outbox adds writes, indexes and cleanup. A crash after Salesforce accepts a request can still cause a repeated attempt. Decision 04 covers work discovery. Safe retries and ordering remain open.
+
+## 04. Poll the outbox every second while idle
+
+**Decision.** Start with one polling loop in the Node.js backend. Check for ready work on startup and once per second when idle. While a backlog exists, fetch more as capacity allows so the polling interval does not limit catch-up to one batch per second.
+
+**Reason.** The same indexed lookup finds new edits, pending work after a restart and retries that become due during a quiet period. One second of normal discovery delay leaves most of the 30-second budget for delivery. We still need to verify end-to-end latency under load.
+
+**Alternatives considered**
+
+- PostgreSQL `LISTEN/NOTIFY` can wake the sender sooner. A disconnected listener can miss a signal, and the passage of a retry deadline alone generates no notification. The backend would need reconnect checks and a retry timer.
+- Combining notifications with periodic polling keeps the recovery check and usually reduces discovery delay. It also adds a listening connection, reconnection logic and coordination between two ways of waking the sender.
+
+**Trade-off.** Each idle polling loop adds roughly one database query per second, even with an empty outbox. Revisit the interval or the hybrid option if measured discovery delays threaten the deadline or idle queries impose significant database load.
