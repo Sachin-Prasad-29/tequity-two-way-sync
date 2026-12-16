@@ -10,7 +10,7 @@
 | Q04. What happens when two portal users edit the same field? | Provisionally, the later accepted save wins. Both users see that value on refresh, Salesforce receives it if needed, and both edits remain in history. Confirm any field ownership or tie rule. |
 | Q05. What establishes edit order? | Use the portal server's `savedAt` time and the signed-in user for portal saves. Salesforce supplies `occurredAt` and `changedBy`. Confirm whether the clocks are close enough to compare edits across systems. |
 
-Two further questions affect correctness. Are the five million existing records already matched (Q06)? Does Salesforce preserve the event ID on redelivery and let us recognize a webhook caused by our own update (Q07)? We provisionally assume both capabilities.
+Confirm that existing records are matched (Q06), redeliveries retain their event IDs and returning writes can be traced (Q07). Safe recovery after a lost reply also depends on unique portal IDs in Salesforce and evidence of which writes succeeded (Q08).
 
 “Billing city” refers to the contact's city. For the reasoning and impact of each assumption, see [Assumptions and questions](02-assumptions-and-questions.md).
 
@@ -28,19 +28,20 @@ flowchart LR
 
 ### 2.2 High-Level Architecture
 
-The portal runs one Node.js application written in TypeScript. Request handling and background sync run inside that application. Both use the same PostgreSQL database.
+Each instance of the Node.js application handles portal requests and background sync. All instances share PostgreSQL for durable work and Redis for the Salesforce request budget.
 
 ```mermaid
 flowchart LR
     subgraph Portal["Tequity portal"]
         UI["React frontend"] -->|HTTPS requests| API
-        subgraph Backend["Node.js backend · TypeScript"]
+        subgraph Backend["Node.js backend · TypeScript · one or more instances"]
             API["Portal API and webhook handler"]
-            Sync["Background sync"]
+            Sync["Background sync · one active send per record"]
         end
         API -->|Save records, history and outgoing edits| DB[("PostgreSQL")]
         Sync -->|Poll outbox every second when idle| DB
         Sync -->|Record delivery outcome| DB
+        Sync <-->|Request permit or wait| Limit[("Redis · shared rate limit")]
     end
     SF["Salesforce"] -->|HTTPS webhook| API
     Sync -->|HTTPS REST API| SF
@@ -52,9 +53,17 @@ flowchart LR
 
 For creates, send the fields required to create the record and link a contact to its customer. For updates, an omitted field stays unchanged.
 
-**Restart behavior.** If the backend stops after commit and before sending, the outbox entry survives. After restart, background sync can find it again. If Salesforce already accepted the write but the backend stopped before recording success, a repeat attempt could duplicate the effect. Safe retries remain an open design question. See [decision 03](06-design-decisions.md#03-keep-pending-salesforce-writes-in-a-separate-outbox).
+**Restart behavior.** Pending edits survive in PostgreSQL. If a send may already have reached Salesforce, the backend checks its outcome before trying again. Section 6.3 covers lost replies.
 
 ### 2.3 Component Responsibilities
+
+| Component | Responsibility |
+|---|---|
+| React frontend | Send the fields the user edited and reuse the save ID when retrying. |
+| Node.js backend | Validate saves and webhooks, claim ready edits and request a permit before every Salesforce call. |
+| PostgreSQL | Keep records, history, receipts, pending work and per-record leases across restarts. |
+| Redis | Coordinate one rolling request window and any Salesforce cooldown across all senders. |
+| Salesforce | Accept record requests and send change notifications to the portal. |
 
 ### 2.4 Network Boundaries
 
@@ -62,7 +71,11 @@ For creates, send the fields required to create the record and link a contact to
 
 ## 4. Data Storage
 
+PostgreSQL stores each accepted portal save with its request ID, field history and outbox entry in one transaction. A webhook receipt is committed with the changes it caused. The [data model](04-data-model.md) defines which IDs remain stable across retries and which change when a processor takes over.
+
 ## 5. Inbound Synchronization
+
+After validation, insert the Salesforce event ID into the receipt table. Only the transaction that inserts it applies the change and records history. Acknowledge after commit. If processing fails, rollback releases the ID so a redelivery can try again. Section 8 covers duplicate requests.
 
 ## 6. Outbound Synchronization
 
@@ -74,12 +87,62 @@ While ready work remains, the loop fetches more as sending capacity becomes avai
 
 An edit saved just after an idle check normally waits up to about one second for discovery. The 30-second target also includes time waiting behind other edits, making the API call and becoming visible in Salesforce. Polling adds idle database reads in exchange for simple restart and retry handling. See [decision 04](06-design-decisions.md#04-poll-the-outbox-every-second-while-idle).
 
+### 6.2 Record ordering and concurrency
+
+Assign each outbound edit a sequence number under a lock on its portal record during the save. This orders sends for that record. Field conflict decisions across systems use separate rules.
+
+1. Start with ten concurrent requests per instance across independent records and one active send per record across all instances. A contact create waits for its customer's Salesforce ID.
+2. In a short PostgreSQL transaction, claim only the earliest unresolved entry for each record. Skip locked candidates, but always check for earlier unresolved entries, including retries waiting for their due time. Claim only as many as there are free slots.
+3. Give each claim a fresh ownership token and a 15-second lease. Once ready to send, request a Redis permit as described in section 6.4. With a permit, check ownership and eligibility, record that transmission may start and commit before dispatch. Discard a permit if the sender stalls or loses its lease.
+4. Use a five-second request timeout. Only the current lease owner can record the result. On success, commit the Salesforce ID mapping if needed and complete the entry together. A confirmed temporary rejection gets a retry time. A permanent rejection blocks that record for correction.
+
+The concurrency, timeout and lease values are starting settings. A delayed edit for contact 101 holds back later edits to 101 while contact 102 can continue.
+
+### 6.3 Lost replies and expired leases
+
+An expired claim with no recorded send attempt is safe to reclaim. If transmission may have started, take a fresh lease for verification. A timeout or lease expiry alone cannot establish whether Salesforce applied a write.
+
+```mermaid
+sequenceDiagram
+    participant B as Background sync
+    participant DB as PostgreSQL
+    participant SF as Salesforce
+    B->>DB: Record attempt for contact 101
+    B->>SF: Create with unique portal ID 101
+    SF--xB: Reply lost after creation
+    B->>DB: Keep later edits to 101 waiting
+    B->>SF: Look up contact by portal ID 101
+    alt Matching record found
+        SF-->>B: Salesforce record ID
+        B->>DB: Link IDs and complete the original entry
+    else Confirmed absent and uniqueness enforced
+        B->>SF: Retry create with the same portal ID
+    else Outcome cannot be verified
+        B->>DB: Retain entry for review
+    end
+```
+
+For an uncertain update, check for confirmation of that specific edit. If it succeeded, complete it. If Salesforce confirms it failed without applying the change, recheck eligibility before retrying. If the outcome stays uncertain, block the record for review. Matching field values alone cannot establish who made the change. See the [API rules](05-api-contracts.md).
+
+### 6.4 Shared Salesforce rate limit
+
+All instances share a starting budget of **80 permits per rolling second** against the 100 requests/second cap. Every create, update, retry, verification and recovery call needs a fresh permit. Incoming webhooks consume none. Ten concurrent calls per instance limit local work. Adding instances never increases the shared budget.
+
+1. A short Redis Lua script uses Redis server time and one sorted set for the Salesforce quota. It checks the shared cooldown, removes permits at least one second old and counts those remaining. Checking and granting happen atomically, so two senders cannot both take the last slot.
+2. Below the limit, record a unique attempt ID with its timestamp and grant one immediate send. Each retry uses a new attempt ID for counting while retaining the same logical edit ID. Never reserve batches or refund failed calls.
+3. At capacity, return the wait until the oldest permit expires. On a Salesforce throttle, extend the shared cooldown using the requested delay or a backed-off retry time. Honor any lower rate Salesforce specifies. Defer unsent work in PostgreSQL and release its claim so waiting consumes no sending slot.
+4. If Redis is unreachable or its answer is uncertain, pause new outbound requests. Portal saves and inbound webhooks can continue. After rate state loss or failover, stop all senders for a full window after the last possible dispatch and honor any outstanding Salesforce cooldown before reopening. If the cooldown is unknown, keep sends paused until it can be verified.
+
+For example, after one instance uses 50 permits and another uses 30 within the same second, a third must wait for a permit to expire. See [decision 08](06-design-decisions.md#08-share-the-salesforce-rate-limit-through-redis).
+
 ## 7. Conflict Resolution
 
 ## 8. Duplicate and Out-of-Order Events
 
+**Duplicate requests.** A repeated portal save with the same request ID returns its saved result. A repeated Salesforce event with the same event ID receives a success acknowledgement after the first commit. Both paths produce one set of history entries. Reusing an ID with a different payload is an error. A different event ID with an older edit time still needs a field-level ordering check.
 ## 9. Synchronization Loop Prevention
 
+Use the outgoing edit reference assumed in Q07 to match a returning webhook to our own write, even if it arrives before the API response. Acknowledge the confirmed echo without creating another user edit or outbound send. Process any independently identified Salesforce edits normally.
 ## 10. Outage and Recovery Calculations
 
 ## 11. Monitoring and Alerting

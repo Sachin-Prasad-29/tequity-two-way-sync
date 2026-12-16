@@ -28,7 +28,7 @@
 - A single pending flag on a contact can hide a second edit if the first send completes after the second save.
 - Reusing the history table saves a table, but couples audit retention to retry updates and cleanup. One save can also change several fields, creating several history entries for a single outgoing request.
 
-**Cost and limits.** The outbox adds writes, indexes and cleanup. A crash after Salesforce accepts a request can still cause a repeated attempt. Decision 04 covers work discovery. Safe retries and ordering remain open.
+**Cost and limits.** The outbox adds writes, indexes and cleanup. A crash after Salesforce accepts a request can still cause a repeated attempt. Decisions 04, 06 and 07 cover discovery, ordering and safe retries.
 
 ## 04. Poll the outbox every second while idle
 
@@ -52,3 +52,29 @@
 **Trade-off.** Separate sends use more calls when a record changes repeatedly. At the assumed peak of 20 portal edits per second, one call per edit uses 20 of the 100 requests per second before retries and other traffic. Size outage recovery assuming every eligible edit needs its own call.
 
 **When to revisit.** Consider combining pending field changes if repeated edits measurably delay delivery or recovery and the client confirms which fields can skip intermediate values in Salesforce.
+
+## 06. Process independent records concurrently and lease each claim
+
+**Decision.** Use PostgreSQL to claim the earliest unresolved send per record. Start with ten concurrent calls, a five-second HTTP timeout and a 15-second lease. Use a fresh token per claim and a stable operation ID across retries. Tune these settings against observed latency.
+
+**Reason.** At an assumed 200 ms per request, one sequential sender handles about five calls per second against 20 incoming portal edits per second. Independent records can proceed in parallel. Row locks alone would allow two different edits to the same record to race. An in-memory lock cannot coordinate a restart or multiple backend instances.
+
+**Cost.** One uncertain send delays that record's later edits. Expiry lets another processor investigate the attempt. It cannot cancel a request already sent. All processors must share the Salesforce rate limit before we scale beyond one sender process.
+
+## 07. Identify each edit and verify uncertain Salesforce writes
+
+**Decision.** Commit the request or event receipt with its local effects. Use a unique portal record ID to recover a lost create response, and verify individual updates by their outgoing reference. Pause unresolved writes for review. See [API contracts](05-api-contracts.md).
+
+**Reason.** Repeating a create can duplicate a contact. Repeating an upsert can update a record that someone has since edited. A local lease token protects PostgreSQL state but cannot prove what Salesforce accepted. An identical city value also cannot identify the author.
+
+**Cost.** Verification uses Salesforce calls and depends on Q07 and Q08. If the evidence is unavailable, a blocked record can miss the 30-second target. This design makes that failure visible and preserves the edit for recovery.
+
+## 08. Share the Salesforce rate limit through Redis
+
+**Decision.** Every sender asks the same Redis primary for one permit per Salesforce request. An atomic sliding window starts at 80 permits per second, leaving 20 requests/second of headroom below the hard cap. A shared cooldown propagates throttling to all instances. See [outbound rate limiting](03-system-design.md#64-shared-salesforce-rate-limit).
+
+**Reason.** Three independent limits of 80 could allow 240 requests in a second. Dividing a quota between instances wastes idle capacity and requires reallocation when instances join or leave. PostgreSQL could coordinate permits, but it would add contention on the same database that handles portal saves and outbox claims. Redis keeps this short-lived coordination separate.
+
+**Trade-off.** Each call adds a Redis round trip. Redis failure can delay sync beyond 30 seconds. Keep limiter keys protected from eviction, pause outbound sends when the limiter is unavailable and retain pending edits in PostgreSQL. A fallback to independent local counters would multiply the quota during an outage.
+
+**Operating assumption.** Redis grants permits atomically on one primary. Replication may lose recent permits during failover, so recovery requires a coordinated pause before traffic resumes. Monitor actual dispatch times because a permit can precede the HTTP call. Verify the rolling limit during concurrent sends, retries and failover before relying on it in production.
