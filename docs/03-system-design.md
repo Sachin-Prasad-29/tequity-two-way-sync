@@ -28,25 +28,31 @@ flowchart LR
 
 ### 2.2 High-Level Architecture
 
-The portal uses one Node.js application written in TypeScript. It handles requests from the React frontend and webhooks from Salesforce. It also calls the Salesforce record API directly.
+The portal runs one Node.js application written in TypeScript. Request handling and background sync run inside that application. Both use the same PostgreSQL database.
 
 ```mermaid
 flowchart LR
     subgraph Portal["Tequity portal"]
-        UI["React frontend"] -->|HTTPS requests| API["Node.js backend · TypeScript"]
-        API <-->|Read and write| DB[(PostgreSQL)]
+        UI["React frontend"] -->|HTTPS requests| API
+        subgraph Backend["Node.js backend · TypeScript"]
+            API["Portal API and webhook handler"]
+            Sync["Background sync"]
+        end
+        API -->|Save records, history and outgoing edits| DB[("PostgreSQL")]
+        DB -->|Pending outbox entries| Sync
+        Sync -->|Record delivery outcome| DB
     end
     SF["Salesforce"] -->|HTTPS webhook| API
-    API -->|HTTPS REST API| SF
+    Sync -->|HTTPS REST API| SF
 ```
 
 **Salesforce to portal.** Sales changes a phone number. Salesforce sends a webhook to the backend, which validates the event and updates the matching contact's phone in PostgreSQL. The frontend reads the updated contact through the backend.
 
-**Portal to Salesforce.** Finance changes the same contact's city to Noida. React sends the contact ID and only the edited field. The backend saves the city in PostgreSQL and calls Salesforce with only the city change. Even if the form still shows the old phone number, that value stays out of both writes.
+**Portal to Salesforce.** Finance changes the same contact's city to Noida. React sends the contact ID and the new city. The backend saves the city, its history and a pending outbox entry in one PostgreSQL transaction. After commit, the user sees the saved city in the portal. Background sync sends only the city change to Salesforce and records the outcome.
 
 For creates, send the fields required to create the record and link a contact to its customer. For updates, an omitted field stays unchanged.
 
-**First failure to examine.** If the backend stops after saving the city in PostgreSQL but before calling Salesforce, the two copies disagree. This direct flow still needs a way to identify and finish that pending update after restart. See the [design decisions](06-design-decisions.md).
+**Restart behavior.** If the backend stops after commit and before sending, the outbox entry survives. After restart, background sync can find it again. If Salesforce already accepted the write but the backend stopped before recording success, a repeat attempt could duplicate the effect. Safe retries remain an open design question. See [decision 03](06-design-decisions.md#03-keep-pending-salesforce-writes-in-a-separate-outbox).
 
 ### 2.3 Component Responsibilities
 
