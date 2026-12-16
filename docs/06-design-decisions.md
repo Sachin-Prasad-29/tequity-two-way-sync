@@ -42,3 +42,13 @@
 - Combining notifications with periodic polling keeps the recovery check and usually reduces discovery delay. It also adds a listening connection, reconnection logic and coordination between two ways of waking the sender.
 
 **Trade-off.** Each idle polling loop adds roughly one database query per second, even with an empty outbox. Revisit the interval or the hybrid option if measured discovery delays threaten the deadline or idle queries impose significant database load.
+
+## 05. Send each eligible edit in order and defer event coalescing
+
+**Decision.** Send each eligible outbound edit separately in order for its record. If three accepted city changes to Delhi, Mumbai and Pune are all eligible, send them in that order even when one poll finds all three. Keep every accepted edit in history. Conflict resolution determines which changes remain eligible for delivery.
+
+**Reason.** Combining pending edits into fewer requests could skip intermediate changes that Salesforce workflows rely on. The client has yet to confirm whether that is acceptable. Combining edits would also require tracking partially replaced changes. For example, if one save changes the phone and city and the next changes only the city, the first phone change still needs delivery.
+
+**Trade-off.** Separate sends use more calls when a record changes repeatedly. At the assumed peak of 20 portal edits per second, one call per edit uses 20 of the 100 requests per second before retries and other traffic. Size outage recovery assuming every eligible edit needs its own call.
+
+**When to revisit.** Consider combining pending field changes if repeated edits measurably delay delivery or recovery and the client confirms which fields can skip intermediate values in Salesforce.
