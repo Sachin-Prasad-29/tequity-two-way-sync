@@ -28,6 +28,26 @@ flowchart LR
 
 ### 2.2 High-Level Architecture
 
+The portal uses one Node.js application written in TypeScript. It handles requests from the React frontend and webhooks from Salesforce. It also calls the Salesforce record API directly.
+
+```mermaid
+flowchart LR
+    subgraph Portal["Tequity portal"]
+        UI["React frontend"] -->|HTTPS requests| API["Node.js backend · TypeScript"]
+        API <-->|Read and write| DB[(PostgreSQL)]
+    end
+    SF["Salesforce"] -->|HTTPS webhook| API
+    API -->|HTTPS REST API| SF
+```
+
+**Salesforce to portal.** Sales changes a phone number. Salesforce sends a webhook to the backend, which validates the event and updates the matching contact's phone in PostgreSQL. The frontend reads the updated contact through the backend.
+
+**Portal to Salesforce.** Finance changes the same contact's city to Noida. React sends the contact ID and only the edited field. The backend saves the city in PostgreSQL and calls Salesforce with only the city change. Even if the form still shows the old phone number, that value stays out of both writes.
+
+For creates, send the fields required to create the record and link a contact to its customer. For updates, an omitted field stays unchanged.
+
+**First failure to examine.** If the backend stops after saving the city in PostgreSQL but before calling Salesforce, the two copies disagree. This direct flow still needs a way to identify and finish that pending update after restart. See the [design decisions](06-design-decisions.md).
+
 ### 2.3 Component Responsibilities
 
 ### 2.4 Network Boundaries
