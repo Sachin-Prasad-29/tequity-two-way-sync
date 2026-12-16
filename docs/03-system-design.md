@@ -28,56 +28,114 @@ flowchart LR
 
 ### 2.2 High-Level Architecture
 
-Each instance of the Node.js application handles portal requests and background sync. All instances share PostgreSQL for durable work and Redis for the Salesforce request budget.
+One Node.js service owns both directions. The API and background tasks share code and a deployment. PostgreSQL carries work across requests, restarts and instances. Redis coordinates the shared Salesforce budget.
 
 ```mermaid
 flowchart LR
-    subgraph Portal["Tequity portal"]
-        UI["React frontend"] -->|HTTPS requests| API
-        subgraph Backend["Node.js backend · TypeScript · one or more instances"]
-            API["Portal API and webhook handler"]
-            Sync["Background sync · one active send per record"]
+    UI["React portal"] -->|HTTPS| API
+    subgraph Tequity["Tequity private network"]
+        subgraph Node["Node.js and TypeScript · replicated service"]
+            API["Portal API"] --> Rules["Field and history rules"]
+            Hook["Webhook endpoint"] --> Rules
+            Sync["Outbox sender"] --> Client["Salesforce client"]
+            Replay["Recovery and reconciliation"] --> Rules
+            Replay --> Client
         end
-        API -->|Save records, history and outgoing edits| DB[("PostgreSQL")]
-        Sync -->|Poll outbox every second when idle| DB
-        Sync -->|Record delivery outcome| DB
-        Sync <-->|Request permit or wait| Limit[("Redis · shared rate limit")]
+        Rules -->|Commit changes| DB[(PostgreSQL)]
+        Sync <-->|Claims and outcomes| DB
+        Replay <-->|Checkpoints| DB
+        Client <-->|Permits and cooldown| Redis[(Redis)]
     end
-    SF["Salesforce"] -->|HTTPS webhook| API
-    Sync -->|HTTPS REST API| SF
+    SF["Salesforce"] -->|HTTPS webhook| Hook
+    Client -->|HTTPS REST| SF
 ```
-
-**Salesforce to portal.** Sales changes a phone number. Salesforce sends a webhook to the backend, which validates the event and updates the matching contact's phone in PostgreSQL. The frontend reads the updated contact through the backend.
-
-**Portal to Salesforce.** Finance changes the same contact's city to Noida. React sends the contact ID and the new city. The backend saves the city, its history and a pending outbox entry in one PostgreSQL transaction. After commit, the user sees the saved city in the portal. Background sync sends only the city change to Salesforce and records the outcome.
-
-For creates, send the fields required to create the record and link a contact to its customer. For updates, an omitted field stays unchanged.
-
-**Restart behavior.** Pending edits survive in PostgreSQL. If a send may already have reached Salesforce, the backend checks its outcome before trying again. Section 6.3 covers lost replies.
 
 ### 2.3 Component Responsibilities
 
 | Component | Responsibility |
 |---|---|
-| React frontend | Send the fields the user edited and reuse the save ID when retrying. |
-| Node.js backend | Validate saves and webhooks, claim ready edits and request a permit before every Salesforce call. |
-| PostgreSQL | Keep records, history, receipts, pending work and per-record leases across restarts. |
-| Redis | Coordinate one rolling request window and any Salesforce cooldown across all senders. |
-| Salesforce | Accept record requests and send change notifications to the portal. |
+| React portal | Submit changed fields and reuse a request ID when retrying a save. |
+| Portal API and webhook endpoint | Authenticate the caller, validate inputs and identify the original edit. |
+| Shared field rules | Resolve links, identify echoes, compare edits and preserve field history. |
+| Background tasks | Deliver pending changes, verify uncertain outcomes and replay missing edits. |
+| Salesforce client | Apply the shared cap, handle throttling and classify responses. |
+| PostgreSQL and Redis | PostgreSQL owns business data and durable work. Redis coordinates permits and temporary pauses across senders. |
+| Salesforce | Own the CRM copy, accept record requests and notify the portal of changes. Historical replay depends on Q03. |
 
 ### 2.4 Network Boundaries
 
+The browser calls the portal API. Salesforce posts to the public webhook endpoint. Only the backend calls Salesforce using the client's OAuth credentials. All three paths use HTTPS. Authenticate the sender before trusting any actor, timestamp or operation reference. Keep PostgreSQL and Redis private and exclude customer payloads and credentials from logs. See [API contracts](05-api-contracts.md).
+
 ## 3. Subproblem Breakdown and Build Order
+
+| Order | Risk and dependency | Check before building further |
+|---|---|---|
+| 1 | Missing source evidence can make the history guarantee impossible. | Verify Q03, Q07 and Q08 with example events and replies. |
+| 2 | Incorrect identity can attach edits to the wrong person. | Match both IDs and handle a contact arriving first. |
+| 3 | A stale form can lose another user's edit. | Preserve both fields and both actors, then test a tied timestamp. |
+| 4 | Redelivery and echoes can invent edits. | Repeat an event and process a mixed echo once. |
+| 5 | A crash can strand a saved edit. | Commit history and outgoing work atomically. Restart before sending. |
+| 6 | Parallel attempts can overtake one another. | Delay one record while another proceeds. Expire a claim safely. |
+| 7 | Replicas can exceed a shared quota. | Count every attempt across all senders in rolling windows. |
+| 8 | A timeout can hide a successful write. | Verify the original outcome before retrying. Exercise throttling and prolonged failure. |
+| 9 | Recovery can overwrite newer changes. | Replay missed events, recheck pending fields and measure backlog drain. |
+| 10 | Healthy processes can hide stale records. | Verify visibility and exercise all three alerts in section 11. |
 
 ## 4. Data Storage
 
-PostgreSQL commits the receipt, field history, current values and any required outbox entry together. Customers and contacts hold the current values. One append-only `edit_history` table also tells us which edit won each field. The [data model](04-data-model.md) describes the lookup index.
+Customers and contacts hold current values and their Salesforce IDs. One indexed edit history supplies the winner for each field. Portal and webhook receipts protect against repeats. The outbox preserves pending work and the checkpoint records replay progress. See the [seven-table model](04-data-model.md).
 
 ## 5. Inbound Synchronization
 
-After validation, insert the Salesforce event ID into the receipt table. Only the transaction that inserts it applies the change and records history. Acknowledge after commit. If processing fails, rollback releases the ID so a redelivery can try again. Section 8 covers duplicate requests.
+```mermaid
+sequenceDiagram
+    participant SF as Salesforce
+    participant API as Webhook handler
+    participant DB as PostgreSQL
+    SF->>API: Contact phone edited
+    API->>API: Authenticate and validate
+    API->>DB: Begin and claim event ID
+    alt Identical receipt already committed
+        DB-->>API: Previous outcome
+        API-->>SF: Return previous acknowledgement
+    else Customer or record mapping missing
+        API->>DB: Commit validated event as deferred
+        API-->>SF: 202 Accepted
+    else Ready
+        API->>DB: Lock record and separate echoes from new edits
+        API->>DB: Commit receipt, history and winning fields
+        API-->>SF: 200 OK
+    end
+```
+
+On create, match the Salesforce ID or the verified portal reference before inserting. For an unknown update, retrieve the missing create or replay its history. A deferred receipt holds the validated event and the missing ID. The background task resumes it once the link exists, using the same receipt. A redelivery alone never marks it applied. Roll back on a failed transaction and return a retryable error.
 
 ## 6. Outbound Synchronization
+
+```mermaid
+sequenceDiagram
+    actor F as Finance user
+    participant A as Portal API
+    participant DB as PostgreSQL
+    participant B as Background sender
+    participant R as Redis
+    participant SF as Salesforce
+    F->>A: Save city Noida with request ID
+    A->>DB: Commit receipt, field edits, winner and outbox
+    A-->>F: Saved locally
+    B->>DB: Claim earliest eligible send for contact
+    B->>R: Request one permit
+    alt Allowed
+        B->>DB: Recheck fields and lease, record attempt
+        B->>SF: Conditional PATCH for city only
+        SF-->>B: 204 No Content
+        B->>DB: Complete with current lease token
+    else Wait
+        B->>DB: Release unsent claim and set next attempt
+    end
+```
+
+For a new contact, resolve its customer's Salesforce ID first. A save can succeed locally while its Salesforce create is pending. Hold subsequent updates behind that create until its ID mapping commits.
 
 ### 6.1 Finding pending work
 
@@ -135,6 +193,31 @@ All instances share a starting budget of **80 permits per rolling second** again
 
 For example, after one instance uses 50 permits and another uses 30 within the same second, a third must wait for a permit to expire. See [decision 08](06-design-decisions.md#08-share-the-salesforce-rate-limit-through-redis).
 
+### 6.5 Retries and prolonged outages
+
+```mermaid
+sequenceDiagram
+    participant B as Sender
+    participant SF as Salesforce
+    participant DB as PostgreSQL
+    participant R as Redis
+    B->>SF: Send with permit
+    alt Confirmed temporary rejection
+        B->>DB: RETRY_WAIT with next attempt time
+    else Throttled
+        B->>R: Extend shared cooldown
+        B->>DB: RETRY_WAIT until allowed
+    else Outcome unknown
+        B->>DB: RECOVERY and verify before replay
+    else Permanent validation error
+        B->>DB: BLOCKED with reason
+    end
+```
+
+For a confirmed temporary failure, use delays of 1, 2, 4, 8, 16, 32 and then 60 seconds. Randomize each delay between half and all of its value. Respect longer provider delays. Keep trying recoverable work. Invalid records wait for correction and explicit release. Other records continue.
+
+After five consecutive availability failures, one shared Redis circuit breaker pauses outbound calls for 30 seconds. Exactly one sender may probe with a permitted read after the pause. Success reopens traffic. Failure doubles the pause up to five minutes. A probe lease allows takeover if its owner stops. Exclude record validation errors from this count. Keep any longer throttle deadline in force.
+
 ## 7. Conflict Resolution
 
 **Last write wins per field.** Two edits compete only when they touch the same field on the same record. Use the portal's server-generated `savedAt` or Salesforce's `occurredAt` in UTC. Delivery time never decides the winner.
@@ -142,6 +225,18 @@ For example, after one instance uses 50 permits and another uses 30 within the s
 1. After checking for duplicates and returning writes, lock the customer or contact row in a short PostgreSQL transaction. All writers take this lock before comparing edits. Assign portal save time and sequence under the lock.
 2. Append one history row per changed field, including the actor and original value submitted. For each touched field, read the highest-ranked edit from the [history index](04-data-model.md#field-history-and-winner-lookup). Apply its value to the business row. Omitted fields stay untouched.
 3. Commit the local effects together. For a portal edit, enqueue only fields that won at save time. If the copies still disagree after a Salesforce edit, verify the remote state and send the winning values where needed. A corrective write references the original edit and creates no new user history.
+
+```mermaid
+sequenceDiagram
+    participant P as Portal
+    participant DB as PostgreSQL
+    participant SF as Salesforce
+    P->>DB: Save city Delhi and queue write at 10:00:01
+    SF->>P: User set city Mumbai at 10:00:05
+    P->>DB: Keep both edits and show Mumbai
+    P->>DB: Recheck pending Delhi before dispatch
+    DB-->>P: Earlier city lost, mark superseded
+```
 
 **Equal timestamps.** For two portal saves, the larger per-record save sequence wins. For two Salesforce edits at the same instant, use the greater event ID in byte order as a deterministic fallback. For an exact cross-system tie, provisionally prefer Salesforce (Q04). These fallback rules give a repeatable result. Clock differences or tied timestamps can obscure the actual order.
 
@@ -162,10 +257,70 @@ Receiving the same event again leaves both the current record and the number of 
 
 ## 9. Synchronization Loop Prevention
 
-Use the outgoing edit reference assumed in Q07 to match a returning webhook to our own write, even if it arrives before the API response. Acknowledge the confirmed echo without creating another user edit or outbound send. Process any independently identified Salesforce edits normally.
+A portal operation can return under a new Salesforce event ID. Compare its verified origin, mapped record, operation ID and the **actual fields sent** against the retained write evidence. Do this before ranking timestamps, including when the webhook precedes the HTTP reply.
+
+| Returned field | Evidence | Action |
+|---|---|---|
+| City = Noida | Confirmed echo of our city write | Mark that field confirmed. Preserve the original actor and edit time. |
+| Owner = Sales Manager | Independent automation edit in the same webhook | Record its actor and time and apply section 7. |
+| City = Noida | Only the value matches | Treat a verified user edit normally. Hold uncertain attribution for verification under Q07. |
+
+Ordinary inbound updates never trigger an automatic send back. Only a verified mismatch schedules a correction. Recheck the current winner before sending it, link the correction to the original edit, and allow one unresolved correction per record and winner. Repeated disagreement after a confirmed correction requires review.
 
 ## 10. Outage and Recovery Calculations
 
+### 10.1 Recover both directions
+
+Every 15 minutes, and immediately after reconnecting, read the assumed change feed from the last committed cursor up to a fixed end position. Webhooks continue during replay. Deduplicate by the original event ID. The replay check catches gaps but cannot meet a 30-second deadline for an undelivered webhook.
+
+```mermaid
+sequenceDiagram
+    participant DB as PostgreSQL
+    participant B as Recovery task
+    participant SF as Salesforce
+    B->>DB: Lease checkpoint and read cursor
+    B->>SF: Request recovery end position
+    loop Until end position
+        B->>SF: Fetch next page with shared permits
+        SF-->>B: Original edits and next cursor
+        B->>DB: Apply or durably defer each edit
+        B->>DB: Advance cursor only after all receipts commit
+    end
+    B->>DB: Recheck dependencies and winning fields
+    B->>SF: Drain eligible writes under shared limit
+```
+
+An interrupted page is safe to replay. A checkpoint records durable receipt. Deferred edits still count as outstanding. Hold writes that might overwrite missed edits until the relevant history is checked. When the feed cannot certify individual records early, hold affected writes through the replay. Revalidate the remote version before dispatch. If the cursor expired, record the gap and request an authoritative export. A snapshot alone can restore current values but cannot reconstruct intermediate edits.
+
+### 10.2 Six hours at assumed peak traffic
+
+Assume 20 portal and 20 Salesforce edits per second throughout the outage. Each portal edit needs one write. Two instances with ten slots each and a 200 ms average request time give a theoretical 20 / 0.2 = 100 calls/s. Use the lower operating ceiling of **80 calls/s**. This estimate assumes enough independent records and available capacity in PostgreSQL.
+
+| Calculation | Result |
+|---|---|
+| Six hours | 6 × 60 × 60 = 21,600 seconds |
+| Portal backlog | 20 × 21,600 = 432,000 pending writes |
+| Missed Salesforce edits if all outage webhooks are lost | 20 × 21,600 = 432,000 edits |
+| Replay with 200 edits/page and 5 pages/s | 432,000 / 200 = 2,160 pages. 2,160 / 5 / 60 = **7.2 minutes** of retrieval |
+| Outbound budget under continuing load | 80 − 20 live writes − 5 replay reads − 5 retries and verification = 50 backlog writes/s |
+| Outbound drain at that sustained rate | 432,000 / 50 / 60 = **144 minutes** |
+
+These are separate work estimates. For a conservative staged example, hold all outbound traffic for the 432 seconds of retrieval. Another 20 × 432 = 8,640 writes arrive. At 50 net backlog writes/s, the combined estimate is 7.2 + 440,640 / 50 / 60 = **154.08 minutes** after connectivity returns. Lend unused capacity to the backlog whenever safe. New edits to a record still wait behind its older work.
+
+A checkpoint 15 minutes old adds up to 18,000 earlier edits at the assumed inbound rate, or 90 pages and 18 seconds of reads, even when already received. The example excludes that overlap, probe delay, replay processing time beyond retrieval and permanently blocked work. Extra version reads, lower quotas, repeated edits to one record or slower calls increase recovery time. If every write also needs a read, 20 live edits use 40 calls/s and only (80 − 40 − 5 − 5) / 2 = 15 backlog edits/s remain. Measure before promising a recovery time.
+
 ## 11. Monitoring and Alerting
 
+Check these three measurements every five seconds. Page the integration on-call engineer at the critical threshold. Trace individual failures by operation and event ID.
+
+| Measurement | Warning | Critical and first action |
+|---|---|---|
+| Oldest known unsynced edit or observed end-to-end delay, by direction | Over 20 seconds during normal operation | Over 30 seconds. Check source delivery times, sender health and throttle state. |
+| Outstanding outbound entries, including leased, delayed and blocked work | Over 600 in normal operation | Over 1,200 and growing for five minutes. Inspect throughput, stuck claims and Redis availability. |
+| Age of the oldest blocked edit or unresolved recovery gap | Any blocked entry or gap | Over five minutes. Investigate the dependency or failed operation before releasing it. |
+
+Measure from the original save time to confirmed visibility. A late webhook can reveal a past breach. A missing webhook remains invisible until reconciliation. During a declared outage, report the incident once and track backlog against the calculated recovery rate. Page if catch-up makes no progress for five minutes after restoration. Keep blocked-work alerts active.
+
 ## 12. Out of Scope
+
+This assessment excludes deletes, UI development, Salesforce login screens, a second region, load tests against real Salesforce and production deployment. React represents the existing portal. Any optional demo uses a fake CRM. Initial migration depends on Q06. See [acceptance criteria](01-requirements.md#acceptance-criteria) and [design decisions](06-design-decisions.md).
