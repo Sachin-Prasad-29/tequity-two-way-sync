@@ -88,3 +88,43 @@
 **Alternatives.** A separate field-state table or JSONB metadata could speed up reads but would duplicate ordering information and require another update on every winning change. Revisit if measured history lookups become a bottleneck.
 
 **Trade-off.** Each changed field adds an indexed read and history index maintenance. Concurrent saves to the same record briefly wait for each other. Source clock accuracy affects the winner, and the client still needs to confirm the equal-time preference in [section 7](03-system-design.md#7-conflict-resolution).
+
+## 10. Confirm echoes one field at a time
+
+**Decision.** Keep the exact field set sent with each operation. Use verified origin information to match the operation, target and field before acknowledging an echo. Apply independent changes in the same webhook normally.
+
+**Why.** An integration user can return our city and a separate automated owner change together. Discarding the whole message loses the owner change. Matching by value alone can erase evidence of a genuine edit. A returning operation may also have a fresh event ID.
+
+**Trade-off.** Keep correlation evidence through the provider's replay period and verify ambiguous events. Complete attribution depends on Q07. If the client cannot provide that evidence, the affected event may need review.
+
+## 11. Keep unresolved work in PostgreSQL and pause repeated failures
+
+**Decision.** Use the existing outbox for due retries, uncertain outcomes and blocked records. Keep an error code and retry time. Separate a confirmed rejection from an unknown outcome. Only release a blocked record after an explicit resolution. Use Redis to coordinate one circuit breaker and recovery probe across instances.
+
+**Why.** Immediate retries during an outage consume the request budget. A separate dead-letter broker adds another place to query and recover records. The outbox already controls which edit can run next.
+
+**Trade-off.** A persistent failure holds up subsequent edits to that record. A shared pause can briefly delay healthy requests. Apply it only to availability failures and keep per-record validation problems isolated. The retry timing and breaker thresholds are initial settings in [section 6.5](03-system-design.md#65-retries-and-prolonged-outages).
+
+## 12. Resolve customer identity before applying a contact
+
+**Decision.** Use stable local IDs and verified Salesforce mappings. Persist a validated inbound contact as a deferred receipt when its parent is missing. Resume it after the parent commits. Hold an outbound contact create until the Salesforce customer ID is available.
+
+**Why.** Matching on email can attach a contact to the wrong person. Creating a placeholder customer can introduce a second record when the real customer arrives.
+
+**Trade-off.** A delayed parent delays its contacts. Index deferred receipts by missing ID, preserve original event times and surface unresolved dependencies through the blocked-work alert.
+
+## 13. Replay from a durable cursor and check for silent gaps
+
+**Decision.** Run incremental reconciliation every 15 minutes and on recovery. Reuse the inbound rules with original event IDs. A checkpoint advances only after each page has durable outcomes. Require a bounded replay before sending stale work when the affected records are unknown.
+
+**Why.** Scanning five million current records is expensive and loses evidence of intermediate values. A replayable feed can restore both values and history. The checkpoint makes restarting a page safe.
+
+**Trade-off.** Reads share the request budget. Feed retention, original edit IDs and per-field evidence require confirmation. The 15-minute check catches silent gaps later than the healthy deadline. Measure the 30-second target independently.
+
+## 14. Plan recovery under live load and measure the backlog
+
+**Decision.** Use two instances with ten slots each for the recovery estimate. Budget 20 live writes, five history reads and five retries or verification calls per second. Lend spare capacity to eligible work within the shared ceiling. Monitor age, backlog and blocked work as described in [section 11](03-system-design.md#11-monitoring-and-alerting).
+
+**Why.** Sizing from the 100 requests/s ceiling alone assumes all calls succeed immediately and ignores users working during recovery. Backlog count alone can also miss a single stranded contact.
+
+**Trade-off.** Average request time cannot guarantee worst-case visibility. Before rollout, exercise slow webhooks, concentrated edits to one record, cold version lookups and Redis failover. Recalculate using measured effective rates.
