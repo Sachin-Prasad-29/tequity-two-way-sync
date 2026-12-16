@@ -50,6 +50,9 @@ Production contains **5 million customers and contacts combined**. This count de
 | Duplicate delivery | Deliver the same phone-change webhook twice. The phone reflects the edit and history contains one occurrence of that edit. |
 | Out-of-order delivery | Deliver the second of two successive Salesforce phone edits first. After both arrive, the second value is current and both edits are in history. If the delayed edit changed only the city, its city change also survives. |
 | Returning webhook | Save a city in the portal, apply it in Salesforce and deliver the resulting webhook. Both copies show the city. The exchange stops with one user edit in history. |
+| Mixed webhook | Return that city together with a genuine owner change. Count the city edit once and retain the new owner and the actor responsible for it. |
+| Contact before customer | Deliver the contact first, then its customer. The contact eventually appears once, linked to the correct customer. |
+| Lost create response | Interrupt the connection after the remote create succeeds. Recover the original record ID without creating a second customer or contact. |
 | Throttling and restart | During a six-hour outage, accept portal edits and restart the sync process. Pending work survives. After recovery, verify delivery while counting every outbound attempt, including retries, against the cap and honoring any lower limit Salesforce requests. |
 | Recovery estimate | State peak and quiet edit rates, the traffic assumed during the outage and the share requiring outbound calls. Show the backlog in requests, divide by the requests per second available for catch-up after ongoing work and retries, then convert seconds to minutes. |
 | Missing Salesforce history | Consider a phone changed twice in Salesforce during the outage with neither webhook delivered. Show how both values, actors and edit times can be recovered under the stated Salesforce capability. If only the final value is retrievable, record the unmet history requirement explicitly. |
@@ -62,6 +65,8 @@ Production contains **5 million customers and contacts combined**. This count de
 - Load testing against real Salesforce.
 - Delivering a production-ready service. Code is optional. Any demo uses a fake Salesforce service.
 
-Initial alignment of existing records and the ability to retrieve missed Salesforce edits remain open client questions. Track these in [Assumptions and questions](02-assumptions-and-questions.md).
+Measure the healthy deadline from the original successful save to the first read that reflects it on the other side. When edits compete, check the winning field value and the history of both edits. Report any missed deadline, including one caused by a delayed webhook.
+
+The [client questions](02-assumptions-and-questions.md) cover initial alignment, missed edits and the capabilities needed to meet these checks. The [system design](03-system-design.md) describes the proposed behavior.
 
 Source: [Round 1 problem statement](../reference/Round1-Problem%20Statement.html).
